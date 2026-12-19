@@ -606,3 +606,267 @@
     scanAllAssets(false);
   }
 })();
+// =========================================================
+// WEB ARAYÜZÜ CANLI HABER AKIŞI & RİSK PANELİ
+// =========================================================
+(function () {
+  let cachedBotNews = null;
+  const liveNewsCache = {};
+  let activeNewsAssetId = null;
+
+  const NEG_WORDS = [
+    "hack", "exploit", "lawsuit", "sec ", "bankrupt", "crash", "plunge", "dump",
+    "delist", "scam", "fraud", "fined", "ban", "tariff", "war ", "recession",
+    "downgrade", "slump", "tumbles", "sell-off", "iflas", "zarar", "ceza",
+    "soruşturma", "dava", "çöküş", "sert düşüş", "bedelli", "kriz", "savaş", "düştü"
+  ];
+  const POS_WORDS = [
+    "etf", "approved", "approval", "partnership", "record", "surge", "rally",
+    "upgrade", "beats", "bullish", "adoption", "buyback", "dividend", "rekor",
+    "temettü", "anlaşma", "ortaklık", "ihale", "yükseldi", "artış", "büyüme", "onay"
+  ];
+
+  const style = document.createElement("style");
+  style.textContent = `
+    #news-panel-box {
+      background: var(--bg-panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px 16px;
+      margin-top: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .news-panel-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    .news-panel-head h3 {
+      font-size: 13px;
+      color: var(--text-main);
+      margin: 0;
+    }
+    .news-badge {
+      font-size: 11px;
+      font-weight: 700;
+      padding: 3px 8px;
+      border-radius: 999px;
+    }
+    .news-badge.pos { background: rgba(38, 166, 154, 0.16); color: #26a69a; }
+    .news-badge.risk { background: rgba(239, 83, 80, 0.16); color: #ef5350; }
+    .news-badge.neu { background: rgba(139, 148, 158, 0.16); color: var(--text-muted); }
+
+    .news-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .news-item {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 12px;
+      padding: 8px 10px;
+      background: var(--bg-main);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      text-decoration: none;
+      color: var(--text-main);
+      font-size: 12.5px;
+      line-height: 1.4;
+      transition: border-color 0.15s;
+    }
+    .news-item:hover { border-color: var(--accent); color: var(--accent); }
+    .news-item-date {
+      font-size: 11px;
+      color: var(--text-muted);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .news-empty {
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+  `;
+  document.head.appendChild(style);
+
+  function ensureNewsContainer() {
+    let box = document.getElementById("news-panel-box");
+    if (box) return box;
+
+    const workspace = document.querySelector(".workspace");
+    const detailPanel = workspace && workspace.children[1];
+    if (!detailPanel) return null;
+
+    box = document.createElement("div");
+    box.id = "news-panel-box";
+    box.innerHTML = `
+      <div class="news-panel-head">
+        <h3 id="news-panel-title">📰 Güncel Haberler</h3>
+        <span id="news-panel-badge" class="news-badge neu">Yükleniyor...</span>
+      </div>
+      <div id="news-panel-list" class="news-list">
+        <div class="news-empty">Haber akışı getiriliyor...</div>
+      </div>
+    `;
+    detailPanel.appendChild(box);
+    return box;
+  }
+
+  async function loadBotNews() {
+    if (cachedBotNews) return cachedBotNews;
+    const urls = [
+      `./data.json?t=${Date.now()}`,
+      `https://raw.githubusercontent.com/Ampolir0s/SG9/main/data.json?t=${Date.now()}`
+    ];
+    for (const u of urls) {
+      try {
+        const res = await fetch(u);
+        if (!res.ok) continue;
+        const json = await res.json();
+        if (json && json.news && Object.keys(json.news).length > 0) {
+          cachedBotNews = json.news;
+          return cachedBotNews;
+        }
+      } catch (_) {}
+    }
+    cachedBotNews = {};
+    return cachedBotNews;
+  }
+
+  async function fetchLiveNewsFallback(cfg) {
+    if (liveNewsCache[cfg.id]) return liveNewsCache[cfg.id];
+    const isTr = cfg.type === "bist";
+    const baseSym = cfg.symbol.replace("/USDT", "").replace(/\s*\(.*\)/, "");
+    const qText = isTr
+      ? `${baseSym} hisse when:5d`
+      : cfg.type === "crypto"
+        ? `${baseSym} crypto when:5d`
+        : `${baseSym} stock when:5d`;
+
+    const rssUrl = isTr
+      ? `https://news.google.com/rss/search?q=${encodeURIComponent(qText)}&hl=tr&gl=TR&ceid=TR:tr`
+      : `https://news.google.com/rss/search?q=${encodeURIComponent(qText)}&hl=en-US&gl=US&ceid=US:en`;
+
+    const proxies = [
+      `https://corsproxy.io/?url=${encodeURIComponent(rssUrl)}`,
+      `https://api.allorigins.win/raw?url=${encodeURIComponent(rssUrl)}`
+    ];
+
+    for (const p of proxies) {
+      try {
+        const res = await fetch(p);
+        if (!res.ok) continue;
+        const xmlText = await res.text();
+        const doc = new DOMParser().parseFromString(xmlText, "text/xml");
+        const items = Array.from(doc.querySelectorAll("item")).slice(0, 4).map(el => ({
+          title: (el.querySelector("title")?.textContent || "").trim(),
+          link: (el.querySelector("link")?.textContent || "").trim(),
+          pub: (el.querySelector("pubDate")?.textContent || "").trim()
+        })).filter(x => x.title);
+
+        if (items.length > 0) {
+          liveNewsCache[cfg.id] = items;
+          return items;
+        }
+      } catch (_) {}
+    }
+    return [];
+  }
+
+  function getSentiment(items) {
+    let neg = 0, pos = 0;
+    items.forEach(it => {
+      const low = it.title.toLowerCase();
+      NEG_WORDS.forEach(w => { if (low.includes(w)) neg++; });
+      POS_WORDS.forEach(w => { if (low.includes(w)) pos++; });
+    });
+    if (neg > pos) return { cls: "risk", text: "⚠️ Olumsuz Haber Riski" };
+    if (pos > neg) return { cls: "pos", text: "📈 Olumlu Haber Akışı" };
+    return { cls: "neu", text: "● Nötr Haber Akışı" };
+  }
+
+  function formatNewsDate(pubStr) {
+    if (!pubStr) return "";
+    const d = new Date(pubStr);
+    if (isNaN(d.getTime())) return "";
+    return d.toLocaleDateString("tr-TR", { day: "2-digit", month: "short" }) +
+      " " + d.toLocaleTimeString("tr-TR", { hour: "2-digit", minute: "2-digit" });
+  }
+
+  async function renderNewsForAsset(assetId) {
+    const box = ensureNewsContainer();
+    if (!box) return;
+
+    const cfg = WATCHLIST_CONFIG.find(c => c.id === assetId);
+    if (!cfg) return;
+
+    activeNewsAssetId = assetId;
+    const titleEl = document.getElementById("news-panel-title");
+    const badgeEl = document.getElementById("news-panel-badge");
+    const listEl = document.getElementById("news-panel-list");
+
+    titleEl.textContent = `📰 Güncel Haberler — ${cfg.symbol}`;
+    badgeEl.className = "news-badge neu";
+    badgeEl.textContent = "Taranıyor...";
+    listEl.innerHTML = `<div class="news-empty">Haberler yükleniyor...</div>`;
+
+    const botNews = await loadBotNews();
+    const lookupKey = assetId === "gau" ? "xau" : assetId;
+    let items = botNews[lookupKey] || [];
+
+    if (items.length === 0) {
+      items = await fetchLiveNewsFallback(cfg);
+    }
+
+    if (activeNewsAssetId !== assetId) return;
+
+    listEl.innerHTML = "";
+    if (!items.length) {
+      badgeEl.className = "news-badge neu";
+      badgeEl.textContent = "Haber Yok";
+      listEl.innerHTML = `<div class="news-empty">Son birkaç günde bu varlık için öne çıkan haber bulunamadı.</div>`;
+      return;
+    }
+
+    const sent = getSentiment(items);
+    badgeEl.className = `news-badge ${sent.cls}`;
+    badgeEl.textContent = sent.text;
+
+    items.slice(0, 4).forEach(item => {
+      const a = document.createElement("a");
+      a.className = "news-item";
+      a.href = /^https?:\/\//i.test(item.link) ? item.link : "#";
+      a.target = "_blank";
+      a.rel = "noopener noreferrer";
+
+      const spanTitle = document.createElement("span");
+      spanTitle.textContent = item.title;
+
+      const spanDate = document.createElement("span");
+      spanDate.className = "news-item-date";
+      spanDate.textContent = formatNewsDate(item.pub);
+
+      a.appendChild(spanTitle);
+      a.appendChild(spanDate);
+      listEl.appendChild(a);
+    });
+  }
+
+  // Varlık değiştikçe haber kutusunu otomatik güncelle
+  const origRenderDetail = window.renderSelectedDetail;
+  if (typeof origRenderDetail === "function") {
+    window.renderSelectedDetail = function (state) {
+      origRenderDetail(state);
+      if (state && state.id) renderNewsForAsset(state.id);
+    };
+  }
+
+  if (typeof selectedId !== "undefined" && selectedId) {
+    renderNewsForAsset(selectedId);
+  }
+})();
